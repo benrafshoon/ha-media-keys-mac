@@ -10,23 +10,23 @@ final class SettingsController: ObservableObject {
     @Published var dashboardURL: String
     @Published var tokenInput: String = ""
     @Published var hasSavedToken: Bool
-    @Published var players: [PlayerConfig]
+    @Published var players: [String]
     @Published var availablePlayers: [AvailableMediaPlayer] = []
     @Published var isLoadingPlayers = false
 
-    @Published var launchAtLogin: Bool
-    @Published var launchAtLoginError: String?
+    @Published var agentError: String?
+    @Published var navigationBehavior: NavigationBehavior
+    @Published var remoteCommandFilter: RemoteCommandFilter
 
     @Published var helperStatus: HelperStatus?
-    @Published var helperRunning: Bool = false
 
     @Published var isTestingSave = false
     @Published var saveStatusMessage: String?
     @Published var saveErrorMessage: String?
 
-    private let configStore: ConfigStore
-    private let loginItemService = SMAppService.loginItem(identifier: AppIdentifiers.helperBundleId)
-    private var statusObserver: NSObjectProtocol?
+    private let configStore = ConfigStore()
+    private let agentService = SMAppService.agent(plistName: AppIdentifiers.agentPlistName)
+    private let xpcClient = HelperXPCClient()
 
     var isConfigured: Bool {
         !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasSavedToken
@@ -39,39 +39,48 @@ final class SettingsController: ObservableObject {
     }
 
     var unconfiguredPlayers: [AvailableMediaPlayer] {
-        let configuredIds = Set(players.map(\.entityId))
+        let configuredIds = Set(players)
         return availablePlayers.filter { !configuredIds.contains($0.entityId) }
     }
 
-    init(configStore: ConfigStore = ConfigStore()) {
-        self.configStore = configStore
-
+    init() {
         // Never read Keychain from the Settings UI process; only HAMediaKeysHelper touches Keychain.
         let stored = configStore.loadNonSecret()
         self.baseURL = stored.baseURL
         self.dashboardURL = stored.dashboardURL
         self.hasSavedToken = stored.hasSavedToken
         self.players = stored.players
-        self.launchAtLogin = loginItemService.status == .enabled
+        self.navigationBehavior = configStore.loadNavigationBehavior()
+        self.remoteCommandFilter = configStore.loadRemoteCommandFilter()
 
-        installStatusObserver()
-        refreshHelperState()
+        xpcClient.onStatusUpdate = { [weak self] status in
+            self?.applyHelperStatus(status)
+        }
+        xpcClient.onDisconnect = { [weak self] in
+            self?.helperStatus = nil
+        }
     }
 
     func shutdown() {
-        if let statusObserver {
-            DistributedNotificationCenter.default().removeObserver(statusObserver)
-            self.statusObserver = nil
-        }
+        xpcClient.invalidate()
     }
 
     func onSettingsOpened() {
-        launchAtLogin = loginItemService.status == .enabled
-        if !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            ensureHelperRunning()
+        navigationBehavior = configStore.loadNavigationBehavior()
+        remoteCommandFilter = configStore.loadRemoteCommandFilter()
+
+        guard ensureAgentRegistered() else {
+            helperStatus = nil
+            return
         }
-        refreshHelperState()
-        requestHelperStatus()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let response = try? await self.xpcClient.send(.getStatus),
+               let status = response.status {
+                self.applyHelperStatus(status)
+            }
+        }
         if isConfigured {
             refreshAvailablePlayers()
         }
@@ -82,25 +91,13 @@ final class SettingsController: ObservableObject {
     }
 
     func addPlayer(_ entityId: String) {
-        guard !players.contains(where: { $0.entityId == entityId }) else { return }
-        players.append(PlayerConfig(entityId: entityId))
+        guard !players.contains(entityId) else { return }
+        players.append(entityId)
         saveStatusMessage = nil
     }
 
     func removePlayer(_ entityId: String) {
-        players.removeAll { $0.entityId == entityId }
-        saveStatusMessage = nil
-    }
-
-    func updateNavMode(for entityId: String, navMode: String) {
-        guard let idx = players.firstIndex(where: { $0.entityId == entityId }) else { return }
-        players[idx].navMode = navMode
-        saveStatusMessage = nil
-    }
-
-    func updateSeekStep(for entityId: String, seekStep: Double) {
-        guard let idx = players.firstIndex(where: { $0.entityId == entityId }) else { return }
-        players[idx].seekStep = max(1, seekStep)
+        players.removeAll { $0 == entityId }
         saveStatusMessage = nil
     }
 
@@ -111,8 +108,7 @@ final class SettingsController: ObservableObject {
             guard let self else { return }
             defer { self.isLoadingPlayers = false }
             do {
-                try await self.ensureHelperSocketReady()
-                let response = try await HelperIPCClient.send(.listPlayers)
+                let response = try await self.xpcClient.send(.listPlayers)
                 if response.ok, let list = response.availablePlayers {
                     self.availablePlayers = list
                 }
@@ -122,22 +118,28 @@ final class SettingsController: ObservableObject {
         }
     }
 
-    func setLaunchAtLogin(_ newValue: Bool) {
-        launchAtLoginError = nil
-        do {
-            if newValue {
-                try loginItemService.register()
-            } else {
-                try loginItemService.unregister()
-            }
-            launchAtLogin = loginItemService.status == .enabled
-            if newValue && loginItemService.status == .requiresApproval {
-                launchAtLoginError = "Approve HA Media Keys in System Settings → General → Login Items."
-            }
-        } catch {
-            launchAtLogin = loginItemService.status == .enabled
-            launchAtLoginError = "Launch at Login failed: \(error.localizedDescription)"
-        }
+    func setNavigationMode(_ mode: NavigationMode) {
+        navigationBehavior.mode = mode
+        saveNavigationPreferences()
+    }
+
+    func setSeekStep(_ seekStep: Double) {
+        navigationBehavior.seekStep = max(1, seekStep)
+        saveNavigationPreferences()
+    }
+
+    private func saveNavigationPreferences() {
+        configStore.saveNavigationBehavior(navigationBehavior)
+        notifyPreferencesChanged()
+    }
+
+    func setRemoteCommandFilter(
+        _ keyPath: WritableKeyPath<RemoteCommandFilter, Bool>,
+        to newValue: Bool
+    ) {
+        remoteCommandFilter[keyPath: keyPath] = newValue
+        configStore.saveRemoteCommandFilter(remoteCommandFilter)
+        notifyPreferencesChanged()
     }
 
     func saveAndConnect() {
@@ -147,20 +149,25 @@ final class SettingsController: ObservableObject {
 
         saveStatusMessage = nil
         saveErrorMessage = nil
+
+        guard ensureAgentRegistered() else {
+            saveErrorMessage = agentError ?? "Background agent is not enabled."
+            return
+        }
+
         isTestingSave = true
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isTestingSave = false }
             do {
-                try await self.ensureHelperSocketReady()
                 let request = HelperIPCRequest.saveAndConnect(
                     baseURL: trimmedURL,
                     dashboardURL: trimmedDashboard,
                     newToken: trimmedToken.isEmpty ? nil : trimmedToken,
                     players: self.players
                 )
-                let response = try await HelperIPCClient.send(request)
+                let response = try await self.xpcClient.send(request)
                 if response.ok {
                     self.baseURL = trimmedURL
                     self.dashboardURL = trimmedDashboard
@@ -169,9 +176,11 @@ final class SettingsController: ObservableObject {
                     if let list = response.availablePlayers {
                         self.availablePlayers = list
                     }
+                    if let status = response.status {
+                        self.applyHelperStatus(status)
+                    }
                     let count = self.players.count
                     self.saveStatusMessage = "Saved (\(count) \(count == 1 ? "player" : "players"))."
-                    self.requestHelperStatus()
                 } else {
                     self.saveErrorMessage = response.error ?? "Connection failed."
                 }
@@ -194,103 +203,43 @@ final class SettingsController: ObservableObject {
     }
 
     func quitAll() {
-        postIPC(IPCNotification.quitHelper)
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: AppIdentifiers.helperBundleId) {
-                app.terminate()
-            }
+        Task { @MainActor [weak self] in
+            _ = try? await self?.xpcClient.send(.quit)
+            self?.xpcClient.invalidate()
             NSApp.terminate(nil)
         }
     }
 
-    // MARK: - Helper management & IPC
+    // MARK: - Background agent & XPC
 
-    private func isHelperRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: AppIdentifiers.helperBundleId).isEmpty
-    }
-
-    private func refreshHelperState() {
-        helperRunning = isHelperRunning()
-        if !helperRunning {
-            helperStatus = nil
-        }
-    }
-
-    private func launchHelperProcess() async throws {
-        let url = Bundle.main.bundleURL.appendingPathComponent(AppIdentifiers.helperRelativePath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw HelperIPCError.socketUnavailable("Embedded helper app not found at \(url.path).")
-        }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.hides = true
-        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-        refreshHelperState()
-    }
-
-    private func ensureHelperRunning() {
-        if isHelperRunning() {
-            helperRunning = true
-            return
-        }
-        Task { @MainActor [weak self] in
+    @discardableResult
+    private func ensureAgentRegistered() -> Bool {
+        agentError = nil
+        if agentService.status == .notRegistered {
             do {
-                try await self?.launchHelperProcess()
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                self?.requestHelperStatus()
+                try agentService.register()
             } catch {
-                self?.saveErrorMessage = "Failed to start helper: \(error.localizedDescription)"
+                agentError = "Failed to register background agent: \(error.localizedDescription)"
+                return false
             }
         }
+        if agentService.status == .requiresApproval {
+            agentError = "Allow HA Media Keys in System Settings → General → Login Items & Extensions."
+            return false
+        }
+        return agentService.status == .enabled
     }
 
-    private func ensureHelperSocketReady() async throws {
-        let sockPath = HelperSocketPath.socketPath()
-        if !isHelperRunning() {
-            try await launchHelperProcess()
-        }
-
-        let deadline = Date().addingTimeInterval(4.0)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: sockPath) && isHelperRunning() {
-                return
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        if !FileManager.default.fileExists(atPath: sockPath) {
-            throw HelperIPCError.socketUnavailable("Background helper did not become ready in time.")
+    private func notifyPreferencesChanged() {
+        Task { @MainActor [weak self] in
+            _ = try? await self?.xpcClient.send(.reloadPreferences)
         }
     }
 
-    private func requestHelperStatus() {
-        postIPC(IPCNotification.requestStatus)
-    }
-
-    private func postIPC(_ name: Notification.Name) {
-        DistributedNotificationCenter.default().postNotificationName(
-            name,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
-    }
-
-    private func installStatusObserver() {
-        statusObserver = DistributedNotificationCenter.default().addObserver(
-            forName: IPCNotification.statusUpdate,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let parsed = HelperStatus.from(userInfo: note.userInfo)
-            Task { @MainActor [weak self] in
-                guard let self, let parsed else { return }
-                self.helperRunning = true
-                self.helperStatus = parsed
-                if parsed.hasSavedToken {
-                    self.hasSavedToken = true
-                }
-            }
+    private func applyHelperStatus(_ status: HelperStatus) {
+        helperStatus = status
+        if status.hasSavedToken {
+            hasSavedToken = true
         }
     }
 }

@@ -6,10 +6,12 @@ APP_NAME="HA Media Keys"
 HELPER_NAME="HA Media Keys Helper"
 MAIN_BUNDLE_ID="io.github.benrafshoon.ha-media-keys"
 HELPER_BUNDLE_ID="io.github.benrafshoon.ha-media-keys.helper"
-VERSION="1.0.0"
+AGENT_PLIST_NAME="${HELPER_BUNDLE_ID}.plist"
+VERSION="1.1.0"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-HELPER_BUNDLE="$APP_BUNDLE/Contents/Library/LoginItems/$HELPER_NAME.app"
+HELPER_BUNDLE="$APP_BUNDLE/Contents/Helpers/$HELPER_NAME.app"
+AGENTS_DIR="$APP_BUNDLE/Contents/Library/LaunchAgents"
 INSTALL=false
 
 for arg in "$@"; do
@@ -39,6 +41,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p \
   "$APP_BUNDLE/Contents/MacOS" \
   "$APP_BUNDLE/Contents/Resources" \
+  "$AGENTS_DIR" \
   "$HELPER_BUNDLE/Contents/MacOS" \
   "$HELPER_BUNDLE/Contents/Resources"
 
@@ -83,7 +86,7 @@ write_plist() {
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
@@ -102,6 +105,31 @@ EOF
 
 write_plist "$APP_BUNDLE/Contents/Info.plist" "HAMediaKeysApp" "$MAIN_BUNDLE_ID"
 write_plist "$HELPER_BUNDLE/Contents/Info.plist" "HAMediaKeysHelper" "$HELPER_BUNDLE_ID"
+
+cat > "$AGENTS_DIR/$AGENT_PLIST_NAME" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${HELPER_BUNDLE_ID}</string>
+  <key>BundleProgram</key>
+  <string>Contents/Helpers/${HELPER_NAME}.app/Contents/MacOS/HAMediaKeysHelper</string>
+  <key>MachServices</key>
+  <dict>
+    <key>${HELPER_BUNDLE_ID}</key>
+    <true/>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>${MAIN_BUNDLE_ID}</string>
+    <string>${HELPER_BUNDLE_ID}</string>
+  </array>
+</dict>
+</plist>
+EOF
 
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
@@ -123,7 +151,7 @@ else
   echo "Signing with identity: $SIGN_IDENTITY"
 fi
 
-# Sign nested LoginItem helper first, then enclosing main app bundle.
+# Sign nested helper bundle first, then enclosing main app bundle.
 codesign --force --sign "$SIGN_IDENTITY" "$HELPER_BUNDLE"
 codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
@@ -132,13 +160,22 @@ echo "Built: $APP_BUNDLE"
 
 if [[ "$INSTALL" == "true" ]]; then
   DEST="/Applications/$APP_NAME.app"
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  LAUNCHD_TARGET="gui/$(id -u)/$HELPER_BUNDLE_ID"
   echo "Installing to $DEST..."
   pkill -x HAMediaKeysHelper 2>/dev/null || true
   pkill -x HAMediaKeysApp 2>/dev/null || true
   sleep 0.3
   rm -rf "$DEST"
   cp -R "$APP_BUNDLE" "$DEST"
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST" "$DEST/Contents/Library/LoginItems/$HELPER_NAME.app" 2>/dev/null || true
-  "$DEST/Contents/MacOS/HAMediaKeysApp" --refresh-login-item
+  "$LSREG" -f "$DEST" "$DEST/Contents/Helpers/$HELPER_NAME.app" 2>/dev/null || true
+  "$DEST/Contents/MacOS/HAMediaKeysApp" --refresh-agent
+  sleep 0.5
+  if launchctl print "$LAUNCHD_TARGET" 2>&1 | grep -q "needs LWCR update"; then
+    # Trigger launchd's repair LWCR update (runs=2) so BTM refreshes the self-signed cdhash.
+    launchctl kickstart "$LAUNCHD_TARGET" 2>/dev/null || true
+    sleep 0.5
+    "$DEST/Contents/MacOS/HAMediaKeysApp" --refresh-agent
+  fi
   echo "Installed: $DEST"
 fi

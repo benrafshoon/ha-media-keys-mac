@@ -33,7 +33,7 @@ public final class HAWebSocketClient {
 
     private var baseURL: String = ""
     private var token: String = ""
-    private var players: [PlayerConfig] = []
+    private var players: [String] = []
     private var shouldRun = false
     private var isSleeping = false
 
@@ -65,7 +65,7 @@ public final class HAWebSocketClient {
         pathMonitor?.cancel()
     }
 
-    public func start(baseURL: String, token: String, players: [PlayerConfig]) {
+    public func start(baseURL: String, token: String, players: [String]) {
         self.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         self.players = players
@@ -77,7 +77,7 @@ public final class HAWebSocketClient {
         connectNow()
     }
 
-    public func updatePlayers(_ newPlayers: [PlayerConfig]) {
+    public func updatePlayers(_ newPlayers: [String]) {
         self.players = newPlayers
         guard let task = socketTask else { return }
         applyPlayers(newPlayers, on: task)
@@ -348,11 +348,13 @@ public final class HAWebSocketClient {
         sendJSON([
             "id": .number(Double(reqId)),
             "type": .string("config/entity_registry/list_for_display"),
-            "include_domains": .array([.string("media_player"), .string("remote")]),
+            "include": .object([
+                "domains": .array([.string("media_player"), .string("remote")]),
+            ]),
         ], on: task)
     }
 
-    private func applyPlayers(_ newPlayers: [PlayerConfig], on task: URLSessionWebSocketTask) {
+    private func applyPlayers(_ newPlayers: [String], on task: URLSessionWebSocketTask) {
         if let oldSubId = entitiesSubId {
             let unsubId = allocateMessageId()
             sendJSON([
@@ -370,7 +372,7 @@ public final class HAWebSocketClient {
         states = [:]
         onConnectionStateChange?(.connected(entityCount: newPlayers.count))
 
-        let entityIds = newPlayers.map(\.entityId).filter { !$0.isEmpty }
+        let entityIds = newPlayers.filter { !$0.isEmpty }
         guard !entityIds.isEmpty else {
             onStateUpdate?(resolvedEntries, states)
             return
@@ -514,7 +516,6 @@ public final class HAWebSocketClient {
             decoded.append(
                 RegistryEntity(
                     entityId: entityId,
-                    platform: obj["pl"]?.stringValue,
                     deviceId: obj["di"]?.stringValue
                 )
             )

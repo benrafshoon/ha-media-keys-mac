@@ -10,16 +10,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
 
     static func main() {
-        if CommandLine.arguments.contains("--refresh-login-item") {
-            let service = SMAppService.loginItem(identifier: AppIdentifiers.helperBundleId)
-            guard service.status == .enabled else { return }
+        if CommandLine.arguments.contains("--refresh-agent") {
+            let service = SMAppService.agent(plistName: AppIdentifiers.agentPlistName)
             do {
-                try service.unregister()
-                // Allow smd/launchd to finish removing the prior job before submitting the new cdhash.
-                usleep(250_000)
-                try service.register()
+                if service.status == .enabled {
+                    try service.unregister()
+                    // Allow smd/launchd to finish removing the prior job before submitting the new cdhash.
+                    usleep(250_000)
+                }
+                if service.status != .requiresApproval {
+                    try service.register()
+                }
             } catch {
-                fputs("Failed to refresh login item: \(error.localizedDescription)\n", stderr)
+                fputs("Failed to refresh background agent: \(error.localizedDescription)\n", stderr)
                 exit(1)
             }
             return

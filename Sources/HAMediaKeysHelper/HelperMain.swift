@@ -15,50 +15,21 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
     private var activeMediaTitle: String?
     private var activePlaybackState: String?
     private var currentBaseURL: String = ""
-    private var currentPlayers: [PlayerConfig] = []
+    private var currentPlayers: [String] = []
     private var cachedToken: String = ""
 
     private let launchedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lastDashboardOpenAt: TimeInterval = 0
 
     private var workspaceObservers: [NSObjectProtocol] = []
-    private var ipcObservers: [NSObjectProtocol] = []
-    private var ipcServer: HelperIPCServer?
+    private var xpcServer: HelperXPCServer?
 
     static func main() {
-        guard ensureSingleInstance() else { return }
-
         let app = NSApplication.shared
         let delegate = HelperAppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
-    }
-
-    private static func ensureSingleInstance() -> Bool {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        let others = NSRunningApplication.runningApplications(
-            withBundleIdentifier: AppIdentifiers.helperBundleId
-        ).filter { $0.processIdentifier != selfPID }
-        guard !others.isEmpty else { return true }
-
-        let isLaunchdManaged = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == AppIdentifiers.helperBundleId
-        guard isLaunchdManaged else {
-            return false
-        }
-
-        // Take over from any manually launched helper so launchd owns the sole instance.
-        for other in others {
-            other.terminate()
-        }
-        let deadline = Date().addingTimeInterval(1.0)
-        while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
-            usleep(25_000)
-        }
-        for other in others where !other.isTerminated {
-            other.forceTerminate()
-        }
-        return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -79,8 +50,8 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installWorkspaceObservers()
-        installIPCObservers()
-        startIPCServer()
+        startXPCServer()
+        reloadPreferences()
         connectInitialConfig()
     }
 
@@ -98,18 +69,14 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ipcServer?.stop()
-        ipcServer = nil
+        xpcServer?.stop()
+        xpcServer = nil
         wsClient.stop()
         nowPlaying.releaseSession()
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers { wsCenter.removeObserver(obs) }
         workspaceObservers.removeAll()
-
-        let distCenter = DistributedNotificationCenter.default()
-        for obs in ipcObservers { distCenter.removeObserver(obs) }
-        ipcObservers.removeAll()
     }
 
     // MARK: - Dashboard click action
@@ -131,9 +98,8 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openMainSettingsApp() {
-        // Helper lives at <Main>.app/Contents/Library/LoginItems/<Helper>.app
+        // Helper lives at <Main>.app/Contents/Helpers/<Helper>.app
         let enclosingMainApp = Bundle.main.bundleURL
-            .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -192,13 +158,18 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
         broadcastStatus()
     }
 
+    private func reloadPreferences() {
+        nowPlaying.commandFilter = configStore.loadRemoteCommandFilter()
+        nowPlaying.navigationBehavior = configStore.loadNavigationBehavior()
+    }
+
     private func clearActiveDisplay() {
         activePlayerName = nil
         activeMediaTitle = nil
         activePlaybackState = nil
     }
 
-    // MARK: - Sleep/wake and IPC
+    // MARK: - Sleep/wake and XPC
 
     private func installWorkspaceObservers() {
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -229,47 +200,33 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func installIPCObservers() {
-        let center = DistributedNotificationCenter.default()
-
-        ipcObservers.append(
-            center.addObserver(
-                forName: IPCNotification.requestStatus,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.broadcastStatus()
-                }
-            }
-        )
-
-        ipcObservers.append(
-            center.addObserver(
-                forName: IPCNotification.quitHelper,
-                object: nil,
-                queue: .main
-            ) { _ in
-                Task { @MainActor in
-                    NSApp.terminate(nil)
-                }
-            }
-        )
-    }
-
-    private func startIPCServer() {
-        let server = HelperIPCServer { [weak self] request in
-            guard let delegate = await MainActor.run(body: { self }) else {
+    private func startXPCServer() {
+        let server = HelperXPCServer { [weak self] request in
+            guard let self else {
                 return HelperIPCResponse(ok: false, error: "Helper is shutting down.")
             }
-            return await delegate.handleIPCRequest(request)
+            return await self.handleIPCRequest(request)
         }
         server.start()
-        ipcServer = server
+        xpcServer = server
     }
 
     private func handleIPCRequest(_ request: HelperIPCRequest) async -> HelperIPCResponse {
         switch request {
+        case .getStatus:
+            return HelperIPCResponse(ok: true, status: currentStatus())
+
+        case .reloadPreferences:
+            reloadPreferences()
+            return HelperIPCResponse(ok: true)
+
+        case .quit:
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                NSApp.terminate(nil)
+            }
+            return HelperIPCResponse(ok: true)
+
         case .listPlayers:
             let nonSecret = configStore.loadNonSecret()
             if cachedToken.isEmpty {
@@ -348,19 +305,18 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
                     broadcastStatus()
                 }
 
-                return HelperIPCResponse(ok: true, availablePlayers: available)
+                return HelperIPCResponse(ok: true, availablePlayers: available, status: currentStatus())
             } catch {
                 return HelperIPCResponse(ok: false, error: error.localizedDescription)
             }
         }
     }
 
-    private func broadcastStatus() {
+    private func currentStatus() -> HelperStatus {
         let hasToken = !cachedToken.isEmpty || configStore.loadNonSecret().hasSavedToken
-        let payload: HelperStatus
         switch connectionState {
         case .connected(let count):
-            payload = HelperStatus(
+            return HelperStatus(
                 state: "connected",
                 entityCount: count,
                 activePlayerName: activePlayerName,
@@ -369,18 +325,15 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
                 hasSavedToken: hasToken
             )
         case .connecting:
-            payload = HelperStatus(state: "connecting", hasSavedToken: hasToken)
+            return HelperStatus(state: "connecting", hasSavedToken: hasToken)
         case .disconnected:
-            payload = HelperStatus(state: "disconnected", hasSavedToken: hasToken)
+            return HelperStatus(state: "disconnected", hasSavedToken: hasToken)
         case .error(let msg):
-            payload = HelperStatus(state: "error", errorMessage: msg, hasSavedToken: hasToken)
+            return HelperStatus(state: "error", errorMessage: msg, hasSavedToken: hasToken)
         }
+    }
 
-        DistributedNotificationCenter.default().postNotificationName(
-            IPCNotification.statusUpdate,
-            object: nil,
-            userInfo: payload.toUserInfo(),
-            deliverImmediately: true
-        )
+    private func broadcastStatus() {
+        xpcServer?.broadcastStatus(currentStatus())
     }
 }

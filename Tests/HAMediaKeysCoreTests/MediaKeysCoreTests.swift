@@ -89,8 +89,9 @@ import Testing
     )
 
     let seekCall = MediaKeysLogic.resolveNavCall(
-        entry: MediaKeysEntry(entityId: "media_player.tv", navMode: "seek_relative", seekStep: 15),
+        entry: MediaKeysEntry(entityId: "media_player.tv"),
         state: state,
+        navigation: NavigationBehavior(mode: .seekRelative, seekStep: 15),
         direction: 1
     )
     #expect(seekCall == ServiceCall(
@@ -99,9 +100,18 @@ import Testing
         data: ["entity_id": .string("media_player.tv"), "seek_position": .number(65)]
     ))
 
+    let unsupportedSeekState = EntityState(state: "playing", attributes: ["supported_features": .number(0)])
+    #expect(MediaKeysLogic.resolveNavCall(
+        entry: MediaKeysEntry(entityId: "media_player.tv"),
+        state: unsupportedSeekState,
+        navigation: NavigationBehavior(mode: .seekRelative, seekStep: 15),
+        direction: 1
+    ) == nil)
+
     let skipCall = MediaKeysLogic.resolveNavCall(
-        entry: MediaKeysEntry(entityId: "media_player.tv", navMode: "track_skip"),
+        entry: MediaKeysEntry(entityId: "media_player.tv"),
         state: state,
+        navigation: NavigationBehavior(mode: .trackSkip),
         direction: -1
     )
     #expect(skipCall == ServiceCall(
@@ -110,29 +120,13 @@ import Testing
         data: ["entity_id": .string("media_player.tv")]
     ))
 
-    let atvPlusCall = MediaKeysLogic.resolveNavCall(
-        entry: MediaKeysEntry(
-            entityId: "media_player.tv",
-            navMode: "fast_forward_rewind",
-            platform: "androidtv_remote_plus"
-        ),
-        state: state,
-        direction: 1
-    )
-    #expect(atvPlusCall == ServiceCall(
-        domain: "androidtv_remote_plus",
-        service: "fast_forward",
-        data: ["entity_id": .string("media_player.tv")]
-    ))
-
     let remoteCall = MediaKeysLogic.resolveNavCall(
         entry: MediaKeysEntry(
             entityId: "media_player.tv",
-            navMode: "fast_forward_rewind",
-            platform: "androidtv_remote",
             remoteEntityId: "remote.tv"
         ),
         state: state,
+        navigation: NavigationBehavior(mode: .fastForwardRewind),
         direction: -1
     )
     #expect(remoteCall == ServiceCall(
@@ -140,6 +134,28 @@ import Testing
         service: "send_command",
         data: ["entity_id": .string("remote.tv"), "command": .string("MEDIA_REWIND")]
     ))
+
+    let ffCall = MediaKeysLogic.resolveNavCall(
+        entry: MediaKeysEntry(
+            entityId: "media_player.tv",
+            remoteEntityId: "remote.tv"
+        ),
+        state: state,
+        navigation: NavigationBehavior(mode: .fastForwardRewind),
+        direction: 1
+    )
+    #expect(ffCall == ServiceCall(
+        domain: "remote",
+        service: "send_command",
+        data: ["entity_id": .string("remote.tv"), "command": .string("MEDIA_FAST_FORWARD")]
+    ))
+
+    #expect(MediaKeysLogic.resolveNavCall(
+        entry: MediaKeysEntry(entityId: "media_player.tv", remoteEntityId: nil),
+        state: state,
+        navigation: NavigationBehavior(mode: .fastForwardRewind),
+        direction: 1
+    ) == nil)
 }
 
 @Test func resolvePlayPauseCallChecksSupportedFeatures() {
@@ -249,54 +265,66 @@ import Testing
     )
 }
 
-@Test func resolveEntriesPopulatesPlatformAndSiblingRemote() {
+@Test func resolveEntriesPopulatesSiblingRemote() {
     let players = [
-        PlayerConfig(entityId: "media_player.living_room_tv", navMode: "fast_forward_rewind", seekStep: 10),
-        PlayerConfig(entityId: "media_player.bedroom_tv", navMode: "fast_forward_rewind", seekStep: 15),
-        PlayerConfig(entityId: "media_player.yaml_only", navMode: "seek_relative", seekStep: 10),
+        "media_player.living_room_tv",
+        "media_player.yaml_only",
     ]
     let registry = [
-        RegistryEntity(entityId: "media_player.living_room_tv", platform: "androidtv_remote_plus", deviceId: "dev1"),
-        RegistryEntity(entityId: "remote.living_room_tv", platform: "androidtv_remote_plus", deviceId: "dev1"),
-        RegistryEntity(entityId: "media_player.bedroom_tv", platform: "androidtv_remote", deviceId: "dev2"),
-        RegistryEntity(entityId: "remote.bedroom_tv", platform: "androidtv_remote", deviceId: "dev2"),
+        RegistryEntity(entityId: "media_player.living_room_tv", deviceId: "dev1"),
+        RegistryEntity(entityId: "remote.living_room_tv", deviceId: "dev1"),
     ]
     let resolved = MediaKeysLogic.resolveEntries(players: players, registry: registry)
     #expect(resolved == [
         MediaKeysEntry(
             entityId: "media_player.living_room_tv",
-            navMode: "fast_forward_rewind",
-            seekStep: 10,
-            platform: "androidtv_remote_plus",
             remoteEntityId: "remote.living_room_tv"
         ),
         MediaKeysEntry(
-            entityId: "media_player.bedroom_tv",
-            navMode: "fast_forward_rewind",
-            seekStep: 15,
-            platform: "androidtv_remote",
-            remoteEntityId: "remote.bedroom_tv"
-        ),
-        MediaKeysEntry(
             entityId: "media_player.yaml_only",
-            navMode: "seek_relative",
-            seekStep: 10,
-            platform: nil,
             remoteEntityId: nil
         ),
     ])
 }
 
-@Test func helperStatusRoundTripsThroughUserInfo() {
-    let original = HelperStatus(
-        state: "connected",
-        entityCount: 2,
-        errorMessage: nil,
-        activePlayerName: "Living Room TV",
-        activeMediaTitle: "Episode 1",
-        activePlaybackState: "playing",
-        hasSavedToken: true
+@Test func shouldIgnoreRemoteCommandSeparatesKeyboardControlCenterBluetoothAndAirPods() {
+    let defaultFilter = RemoteCommandFilter()
+    let keyboard = RemoteCommandMetadata(
+        senderID: "SenderDevice = <Mac>, SenderBundleIdentifier = <com.apple.rcd>, SenderPID = <2599>"
     )
-    let roundTripped = HelperStatus.from(userInfo: original.toUserInfo())
-    #expect(roundTripped == original)
+    let controlCenter = RemoteCommandMetadata(
+        senderID: "SenderDevice = <Mac>, SenderBundleIdentifier = <com.apple.controlcenter>, SenderPID = <658>"
+    )
+    let bluetoothButton = RemoteCommandMetadata(
+        senderID: "SenderDevice = <Mac>, SenderBundleIdentifier = <com.apple.bluetoothd>, SenderPID = <429>"
+    )
+    let avrcpInterface = RemoteCommandMetadata(interfaceID: "com.apple.AVRCP")
+    let airPodsEarDetection = RemoteCommandMetadata(alwaysIgnoreDuringSharePlay: true)
+    let unavailable = RemoteCommandMetadata()
+
+    // Defaults (both ignore flags enabled): keyboard & Control Center allowed; BT & AirPods ear-detection ignored.
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: keyboard, filter: defaultFilter) == false)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: controlCenter, filter: defaultFilter) == false)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: bluetoothButton, filter: defaultFilter) == true)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: avrcpInterface, filter: defaultFilter) == true)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: airPodsEarDetection, filter: defaultFilter) == true)
+    // Fail open when private metadata is unavailable.
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: unavailable, filter: defaultFilter) == false)
+
+    // Allow Bluetooth buttons while still ignoring AirPods ear-detection.
+    let allowBT = RemoteCommandFilter(ignoreBluetoothControls: false, ignoreAirPodsEarDetection: true)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: bluetoothButton, filter: allowBT) == false)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: avrcpInterface, filter: allowBT) == false)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: airPodsEarDetection, filter: allowBT) == true)
+
+    // Allow AirPods ear-detection while still ignoring Bluetooth buttons.
+    let allowEar = RemoteCommandFilter(ignoreBluetoothControls: true, ignoreAirPodsEarDetection: false)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: bluetoothButton, filter: allowEar) == true)
+    #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: airPodsEarDetection, filter: allowEar) == false)
+
+    // Bluetooth `Play` toggles to paused when already playing; explicit non-BT `Play` stays playing.
+    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: bluetoothButton) == "paused")
+    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "paused", metadata: bluetoothButton) == "playing")
+    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: controlCenter) == "playing")
+    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: airPodsEarDetection) == "playing")
 }

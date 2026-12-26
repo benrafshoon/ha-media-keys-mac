@@ -113,15 +113,19 @@ public enum MediaKeysLogic {
     }
 
     /// Resolve the Home Assistant service call for Previous (-1) / Next (+1).
+    /// Returns `nil` (no-op) when the selected mode is unsupported by the target player.
     public static func resolveNavCall(
         entry: MediaKeysEntry,
         state: EntityState,
+        navigation: NavigationBehavior,
         direction: Int,
         nowSec: Double = Date().timeIntervalSince1970
-    ) -> ServiceCall {
+    ) -> ServiceCall? {
         let dir = direction >= 0 ? 1 : -1
-        if entry.navMode == "seek_relative", supportsSeek(state) {
-            let step = entry.seekStep > 0 ? entry.seekStep : 10
+        switch navigation.mode {
+        case .seekRelative:
+            guard supportsSeek(state) else { return nil }
+            let step = navigation.seekStep > 0 ? navigation.seekStep : 10
             let delta = Double(dir) * step
             return ServiceCall(
                 domain: "media_player",
@@ -131,33 +135,25 @@ public enum MediaKeysLogic {
                     "seek_position": .number(computeRelativeSeek(state, deltaSec: delta, nowSec: nowSec)),
                 ]
             )
-        }
 
-        if entry.navMode == "fast_forward_rewind" {
-            if entry.platform == "androidtv_remote_plus" {
-                return ServiceCall(
-                    domain: "androidtv_remote_plus",
-                    service: dir > 0 ? "fast_forward" : "rewind",
-                    data: ["entity_id": .string(entry.entityId)]
-                )
-            }
-            if let remoteId = entry.remoteEntityId, !remoteId.isEmpty {
-                return ServiceCall(
-                    domain: "remote",
-                    service: "send_command",
-                    data: [
-                        "entity_id": .string(remoteId),
-                        "command": .string(dir > 0 ? "MEDIA_FAST_FORWARD" : "MEDIA_REWIND"),
-                    ]
-                )
-            }
-        }
+        case .fastForwardRewind:
+            guard let remoteId = entry.remoteEntityId, !remoteId.isEmpty else { return nil }
+            return ServiceCall(
+                domain: "remote",
+                service: "send_command",
+                data: [
+                    "entity_id": .string(remoteId),
+                    "command": .string(dir > 0 ? "MEDIA_FAST_FORWARD" : "MEDIA_REWIND"),
+                ]
+            )
 
-        return ServiceCall(
-            domain: "media_player",
-            service: dir > 0 ? "media_next_track" : "media_previous_track",
-            data: ["entity_id": .string(entry.entityId)]
-        )
+        case .trackSkip:
+            return ServiceCall(
+                domain: "media_player",
+                service: dir > 0 ? "media_next_track" : "media_previous_track",
+                data: ["entity_id": .string(entry.entityId)]
+            )
+        }
     }
 
     /// Build title, artist, and resolved artwork URL from standard media_player attributes.
@@ -258,35 +254,26 @@ public enum MediaKeysLogic {
         }
     }
 
-    /// Resolve locally configured players against Home Assistant's entity registry
-    /// (`config/entity_registry/list_for_display`) to populate `platform` and sibling `remote_entity_id`.
+    /// Resolve locally configured player entity IDs against Home Assistant's entity registry
+    /// (`config/entity_registry/list_for_display`) to populate sibling `remote_entity_id`.
     public static func resolveEntries(
-        players: [PlayerConfig],
+        players: [String],
         registry: [RegistryEntity]
     ) -> [MediaKeysEntry] {
-        var byEntityId: [String: RegistryEntity] = [:]
+        var deviceByEntityId: [String: String] = [:]
         var remoteByDeviceId: [String: String] = [:]
 
         for item in registry {
-            byEntityId[item.entityId] = item
-            if item.entityId.hasPrefix("remote."),
-               let deviceId = item.deviceId,
-               !deviceId.isEmpty,
-               remoteByDeviceId[deviceId] == nil {
+            guard let deviceId = item.deviceId, !deviceId.isEmpty else { continue }
+            deviceByEntityId[item.entityId] = deviceId
+            if item.entityId.hasPrefix("remote."), remoteByDeviceId[deviceId] == nil {
                 remoteByDeviceId[deviceId] = item.entityId
             }
         }
 
-        return players.map { player in
-            let reg = byEntityId[player.entityId]
-            let siblingRemote = reg?.deviceId.flatMap { remoteByDeviceId[$0] }
-            return MediaKeysEntry(
-                entityId: player.entityId,
-                navMode: player.navMode,
-                seekStep: player.seekStep,
-                platform: reg?.platform,
-                remoteEntityId: siblingRemote
-            )
+        return players.map { entityId in
+            let siblingRemote = deviceByEntityId[entityId].flatMap { remoteByDeviceId[$0] }
+            return MediaKeysEntry(entityId: entityId, remoteEntityId: siblingRemote)
         }
     }
 
@@ -329,6 +316,34 @@ public enum MediaKeysLogic {
         components.query = nil
         components.fragment = nil
         return components.url
+    }
+
+    /// Decide whether an incoming macOS remote media command should be ignored based on
+    /// its MediaRemote metadata and user filter settings. Empty metadata fails open.
+    public static func shouldIgnoreRemoteCommand(
+        metadata: RemoteCommandMetadata,
+        filter: RemoteCommandFilter
+    ) -> Bool {
+        if filter.ignoreAirPodsEarDetection, metadata.alwaysIgnoreDuringSharePlay {
+            return true
+        }
+        if filter.ignoreBluetoothControls, metadata.isBluetoothControl {
+            return true
+        }
+        return false
+    }
+
+    /// Resolve the target playback state for an explicit `playCommand`.
+    /// Bluetooth AVRCP headphones (such as AirPods stem press) send `Play` on every press
+    /// when no macOS A2DP audio stream is active, so toggle to `"paused"` when already playing.
+    public static func nextStateForPlayCommand(
+        currentState: String,
+        metadata: RemoteCommandMetadata
+    ) -> String {
+        if metadata.isBluetoothControl, currentState == "playing" {
+            return "paused"
+        }
+        return "playing"
     }
 
     private static func parseHTTPURLComponents(_ raw: String) -> URLComponents? {

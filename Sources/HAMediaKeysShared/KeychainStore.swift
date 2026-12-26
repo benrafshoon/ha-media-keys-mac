@@ -83,7 +83,11 @@ public final class ConfigStore {
         static let baseURL = "ha_base_url"
         static let dashboardURL = "ha_dashboard_url"
         static let players = "ha_media_players"
+        static let navMode = "ha_nav_mode"
+        static let seekStep = "ha_seek_step"
         static let hasSavedToken = "ha_has_saved_token"
+        static let ignoreBluetoothControls = "ha_ignore_bluetooth_controls"
+        static let ignoreAirPodsEarDetection = "ha_ignore_airpods_ear_detection"
     }
 
     private let defaults: UserDefaults
@@ -115,28 +119,50 @@ public final class ConfigStore {
         baseURL: String,
         dashboardURL: String,
         hasSavedToken: Bool,
-        players: [PlayerConfig]
+        players: [String]
     ) {
         let url = defaults.string(forKey: Keys.baseURL) ?? ""
         let dashboard = defaults.string(forKey: Keys.dashboardURL) ?? ""
         let hasSavedToken = defaults.bool(forKey: Keys.hasSavedToken)
-        let players: [PlayerConfig] = defaults.data(forKey: Keys.players)
-            .flatMap { try? JSONDecoder().decode([PlayerConfig].self, from: $0) } ?? []
+        let players = defaults.stringArray(forKey: Keys.players) ?? []
         return (url, dashboard, hasSavedToken, players)
+    }
+
+    public func loadNavigationBehavior() -> NavigationBehavior {
+        let mode = defaults.string(forKey: Keys.navMode).flatMap(NavigationMode.init(rawValue:)) ?? .seekRelative
+        let storedStep = defaults.object(forKey: Keys.seekStep) as? Double ?? 10
+        return NavigationBehavior(mode: mode, seekStep: max(1, storedStep))
+    }
+
+    public func saveNavigationBehavior(_ behavior: NavigationBehavior) {
+        defaults.set(behavior.mode.rawValue, forKey: Keys.navMode)
+        defaults.set(max(1, behavior.seekStep), forKey: Keys.seekStep)
+    }
+
+    public func loadRemoteCommandFilter() -> RemoteCommandFilter {
+        let ignoreBluetooth = defaults.object(forKey: Keys.ignoreBluetoothControls) as? Bool ?? true
+        let ignoreAirPods = defaults.object(forKey: Keys.ignoreAirPodsEarDetection) as? Bool ?? true
+        return RemoteCommandFilter(
+            ignoreBluetoothControls: ignoreBluetooth,
+            ignoreAirPodsEarDetection: ignoreAirPods
+        )
+    }
+
+    public func saveRemoteCommandFilter(_ filter: RemoteCommandFilter) {
+        defaults.set(filter.ignoreBluetoothControls, forKey: Keys.ignoreBluetoothControls)
+        defaults.set(filter.ignoreAirPodsEarDetection, forKey: Keys.ignoreAirPodsEarDetection)
     }
 
     public func save(
         baseURL: String,
         dashboardURL: String,
-        players: [PlayerConfig],
+        players: [String],
         token: String,
         updateKeychain: Bool
     ) throws {
         defaults.set(baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.baseURL)
         defaults.set(dashboardURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.dashboardURL)
-        if let encoded = try? JSONEncoder().encode(players) {
-            defaults.set(encoded, forKey: Keys.players)
-        }
+        defaults.set(players, forKey: Keys.players)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if updateKeychain {
             try keychain.saveToken(trimmedToken)

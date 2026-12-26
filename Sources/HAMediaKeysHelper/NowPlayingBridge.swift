@@ -12,6 +12,8 @@ private final class SendableImageBox: @unchecked Sendable {
 @MainActor
 final class NowPlayingBridge {
     var onServiceCall: ((ServiceCall) -> Void)?
+    var commandFilter = RemoteCommandFilter()
+    var navigationBehavior = NavigationBehavior()
 
     private var origin: String = ""
     private var authToken: String = ""
@@ -129,44 +131,59 @@ final class NowPlayingBridge {
 
     // MARK: - Remote commands
 
+    nonisolated private static func extractCommandMetadata(from event: MPRemoteCommandEvent) -> RemoteCommandMetadata {
+        let selector = NSSelectorFromString("mediaRemoteOptions")
+        guard event.responds(to: selector),
+              let raw = event.perform(selector)?.takeUnretainedValue() as? [String: Any] else {
+            return RemoteCommandMetadata()
+        }
+        return RemoteCommandMetadata(
+            senderID: raw["kMRMediaRemoteOptionSenderID"] as? String,
+            interfaceID: raw["kMRMediaRemoteOptionRemoteControlInterfaceIdentifier"] as? String,
+            alwaysIgnoreDuringSharePlay: (raw["kMRMediaRemoteOptionAlwaysIgnoreDuringSharePlay"] as? NSNumber)?.boolValue ?? false
+        )
+    }
+
     nonisolated private static func registerRemoteCommands(bridge: NowPlayingBridge) {
         let center = MPRemoteCommandCenter.shared()
 
-        center.playCommand.addTarget { [weak bridge] _ in
-            Task { @MainActor [weak bridge] in
-                bridge?.handlePlayPause(nextState: "playing")
+        func bind(
+            _ command: MPRemoteCommand,
+            action: @escaping @MainActor @Sendable (NowPlayingBridge, RemoteCommandMetadata) -> Void
+        ) {
+            command.addTarget { [weak bridge] event in
+                let metadata = extractCommandMetadata(from: event)
+                Task { @MainActor [weak bridge] in
+                    guard let bridge,
+                          !MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: metadata, filter: bridge.commandFilter) else {
+                        return
+                    }
+                    action(bridge, metadata)
+                }
+                return .success
             }
-            return .success
         }
 
-        center.pauseCommand.addTarget { [weak bridge] _ in
-            Task { @MainActor [weak bridge] in
-                bridge?.handlePlayPause(nextState: "paused")
-            }
-            return .success
+        bind(center.playCommand) { bridge, metadata in
+            guard let target = bridge.activeTarget else { return }
+            let nextState = MediaKeysLogic.nextStateForPlayCommand(
+                currentState: target.state.state,
+                metadata: metadata
+            )
+            bridge.handlePlayPause(nextState: nextState)
         }
-
-        center.togglePlayPauseCommand.addTarget { [weak bridge] _ in
-            Task { @MainActor [weak bridge] in
-                guard let bridge, let target = bridge.activeTarget else { return }
-                let nextState = target.state.state == "playing" ? "paused" : "playing"
-                bridge.handlePlayPause(nextState: nextState)
-            }
-            return .success
+        bind(center.pauseCommand) { bridge, _ in
+            bridge.handlePlayPause(nextState: "paused")
         }
-
-        center.nextTrackCommand.addTarget { [weak bridge] _ in
-            Task { @MainActor [weak bridge] in
-                bridge?.handleNav(direction: 1)
-            }
-            return .success
+        bind(center.togglePlayPauseCommand) { bridge, _ in
+            guard let target = bridge.activeTarget else { return }
+            bridge.handlePlayPause(nextState: target.state.state == "playing" ? "paused" : "playing")
         }
-
-        center.previousTrackCommand.addTarget { [weak bridge] _ in
-            Task { @MainActor [weak bridge] in
-                bridge?.handleNav(direction: -1)
-            }
-            return .success
+        bind(center.nextTrackCommand) { bridge, _ in
+            bridge.handleNav(direction: 1)
+        }
+        bind(center.previousTrackCommand) { bridge, _ in
+            bridge.handleNav(direction: -1)
         }
 
         center.changePlaybackPositionCommand.addTarget { [weak bridge] event in
@@ -226,11 +243,14 @@ final class NowPlayingBridge {
 
     private func handleNav(direction: Int) {
         guard allowAction(), let target = activeTarget else { return }
-        let call = MediaKeysLogic.resolveNavCall(
+        guard let call = MediaKeysLogic.resolveNavCall(
             entry: target.entry,
             state: target.state,
+            navigation: navigationBehavior,
             direction: direction
-        )
+        ) else {
+            return
+        }
         onServiceCall?(call)
     }
 

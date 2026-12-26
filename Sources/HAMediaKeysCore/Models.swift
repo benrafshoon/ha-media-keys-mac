@@ -68,25 +68,18 @@ public enum JSONValue: Equatable, Sendable, Codable {
     }
 }
 
-public struct PlayerConfig: Equatable, Sendable, Codable, Identifiable {
-    public var id: String { entityId }
-    public let entityId: String
-    public var navMode: String
+public enum NavigationMode: String, Equatable, Sendable {
+    case seekRelative = "seek_relative"
+    case trackSkip = "track_skip"
+    case fastForwardRewind = "fast_forward_rewind"
+}
+
+public struct NavigationBehavior: Equatable, Sendable {
+    public var mode: NavigationMode
     public var seekStep: Double
 
-    enum CodingKeys: String, CodingKey {
-        case entityId = "entity_id"
-        case navMode = "nav_mode"
-        case seekStep = "seek_step"
-    }
-
-    public init(
-        entityId: String,
-        navMode: String = "seek_relative",
-        seekStep: Double = 10
-    ) {
-        self.entityId = entityId
-        self.navMode = navMode
+    public init(mode: NavigationMode = .seekRelative, seekStep: Double = 10) {
+        self.mode = mode
         self.seekStep = seekStep
     }
 }
@@ -104,34 +97,23 @@ public struct AvailableMediaPlayer: Equatable, Sendable, Codable, Identifiable {
 
 public struct RegistryEntity: Equatable, Sendable {
     public let entityId: String
-    public let platform: String?
     public let deviceId: String?
 
-    public init(entityId: String, platform: String? = nil, deviceId: String? = nil) {
+    public init(entityId: String, deviceId: String? = nil) {
         self.entityId = entityId
-        self.platform = platform
         self.deviceId = deviceId
     }
 }
 
 public struct MediaKeysEntry: Equatable, Sendable {
     public let entityId: String
-    public let navMode: String
-    public let seekStep: Double
-    public let platform: String?
     public let remoteEntityId: String?
 
     public init(
         entityId: String,
-        navMode: String = "seek_relative",
-        seekStep: Double = 10,
-        platform: String? = nil,
         remoteEntityId: String? = nil
     ) {
         self.entityId = entityId
-        self.navMode = navMode
-        self.seekStep = seekStep
-        self.platform = platform
         self.remoteEntityId = remoteEntityId
     }
 }
@@ -196,5 +178,46 @@ public struct ServiceCall: Equatable, Sendable {
         self.domain = domain
         self.service = service
         self.data = data
+    }
+}
+
+public struct RemoteCommandFilter: Equatable, Sendable {
+    public var ignoreBluetoothControls: Bool
+    public var ignoreAirPodsEarDetection: Bool
+
+    public init(
+        ignoreBluetoothControls: Bool = true,
+        ignoreAirPodsEarDetection: Bool = true
+    ) {
+        self.ignoreBluetoothControls = ignoreBluetoothControls
+        self.ignoreAirPodsEarDetection = ignoreAirPodsEarDetection
+    }
+}
+
+public struct RemoteCommandMetadata: Equatable, Sendable {
+    public let senderID: String?
+    public let interfaceID: String?
+    public let alwaysIgnoreDuringSharePlay: Bool
+
+    public init(
+        senderID: String? = nil,
+        interfaceID: String? = nil,
+        alwaysIgnoreDuringSharePlay: Bool = false
+    ) {
+        self.senderID = senderID
+        self.interfaceID = interfaceID
+        self.alwaysIgnoreDuringSharePlay = alwaysIgnoreDuringSharePlay
+    }
+
+    public var isBluetoothControl: Bool {
+        if let senderID,
+           senderID.localizedCaseInsensitiveContains("com.apple.bluetoothd") {
+            return true
+        }
+        if let interfaceID,
+           interfaceID.localizedCaseInsensitiveContains("AVRCP") {
+            return true
+        }
+        return false
     }
 }
