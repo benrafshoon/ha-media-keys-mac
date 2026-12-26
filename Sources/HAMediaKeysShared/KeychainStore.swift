@@ -1,0 +1,146 @@
+import Foundation
+import HAMediaKeysCore
+import Security
+
+public enum KeychainError: LocalizedError {
+    case unexpectedStatus(OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unexpectedStatus(let status):
+            if let message = SecCopyErrorMessageString(status, nil) as String? {
+                return "Keychain error (\(status)): \(message)"
+            }
+            return "Keychain error (\(status))"
+        }
+    }
+}
+
+public struct KeychainStore: Sendable {
+    public let service: String
+    public let account: String
+
+    public init(
+        service: String = AppIdentifiers.keychainService,
+        account: String = AppIdentifiers.keychainAccount
+    ) {
+        self.service = service
+        self.account = account
+    }
+
+    public func loadToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public func saveToken(_ token: String) throws {
+        guard let data = token.data(using: .utf8) else { return }
+
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus != errSecItemNotFound {
+            throw KeychainError.unexpectedStatus(updateStatus)
+        }
+
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        addQuery[kSecAttrLabel as String] = "HA Media Keys Access Token"
+
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(addStatus)
+        }
+    }
+}
+
+public final class ConfigStore {
+    private enum Keys {
+        static let baseURL = "ha_base_url"
+        static let dashboardURL = "ha_dashboard_url"
+        static let players = "ha_media_players"
+        static let hasSavedToken = "ha_has_saved_token"
+    }
+
+    private let defaults: UserDefaults
+    private let keychain: KeychainStore
+
+    public init(
+        defaults: UserDefaults = UserDefaults(suiteName: AppIdentifiers.defaultsSuiteName) ?? .standard,
+        keychain: KeychainStore = KeychainStore()
+    ) {
+        self.defaults = defaults
+        self.keychain = keychain
+    }
+
+    public func loadToken() -> String {
+        let token = keychain.loadToken() ?? ""
+        if !token.isEmpty {
+            defaults.set(true, forKey: Keys.hasSavedToken)
+        }
+        return token
+    }
+
+    public func loadDashboardURL() -> URL? {
+        let url = defaults.string(forKey: Keys.baseURL) ?? ""
+        let dashboard = defaults.string(forKey: Keys.dashboardURL) ?? ""
+        return MediaKeysLogic.resolveDashboardURL(dashboardURL: dashboard, baseURL: url)
+    }
+
+    public func loadNonSecret() -> (
+        baseURL: String,
+        dashboardURL: String,
+        hasSavedToken: Bool,
+        players: [PlayerConfig]
+    ) {
+        let url = defaults.string(forKey: Keys.baseURL) ?? ""
+        let dashboard = defaults.string(forKey: Keys.dashboardURL) ?? ""
+        let hasSavedToken = defaults.bool(forKey: Keys.hasSavedToken)
+        let players: [PlayerConfig] = defaults.data(forKey: Keys.players)
+            .flatMap { try? JSONDecoder().decode([PlayerConfig].self, from: $0) } ?? []
+        return (url, dashboard, hasSavedToken, players)
+    }
+
+    public func save(
+        baseURL: String,
+        dashboardURL: String,
+        players: [PlayerConfig],
+        token: String,
+        updateKeychain: Bool
+    ) throws {
+        defaults.set(baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.baseURL)
+        defaults.set(dashboardURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.dashboardURL)
+        if let encoded = try? JSONEncoder().encode(players) {
+            defaults.set(encoded, forKey: Keys.players)
+        }
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if updateKeychain {
+            try keychain.saveToken(trimmedToken)
+        }
+        defaults.set(!trimmedToken.isEmpty, forKey: Keys.hasSavedToken)
+    }
+}
