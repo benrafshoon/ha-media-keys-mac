@@ -147,12 +147,10 @@ public struct ActiveTarget: Equatable, Sendable {
 public struct PositionState: Equatable, Sendable {
     /// `nil` represents a live/indeterminate stream (equivalent to `Infinity` in Web MediaSession).
     public let duration: Double?
-    public let playbackRate: Double
     public let position: Double
 
-    public init(duration: Double?, playbackRate: Double, position: Double) {
+    public init(duration: Double?, position: Double) {
         self.duration = duration
-        self.playbackRate = playbackRate
         self.position = position
     }
 }

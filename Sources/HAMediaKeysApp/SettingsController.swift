@@ -212,7 +212,6 @@ final class SettingsController: ObservableObject {
 
     // MARK: - Background agent & XPC
 
-    @discardableResult
     private func ensureAgentRegistered() -> Bool {
         agentError = nil
         if agentService.status == .notRegistered {

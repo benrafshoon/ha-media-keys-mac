@@ -35,15 +35,26 @@ import Testing
     )
     let nowSec = MediaKeysLogic.parseISO8601Seconds("2026-12-25T10:00:15.500000+00:00")!
     let posPlaying = MediaKeysLogic.computePositionState(playing, nowSec: nowSec)
-    #expect(posPlaying == PositionState(duration: 1200, playbackRate: 1.0, position: 115))
+    #expect(posPlaying == PositionState(duration: 1200, position: 115))
 
     var paused = playing
     paused.state = "paused"
     let posPaused = MediaKeysLogic.computePositionState(paused, nowSec: nowSec)
-    #expect(posPaused == PositionState(duration: 1200, playbackRate: 0.0, position: 100))
+    #expect(posPaused == PositionState(duration: 1200, position: 100))
 
     let live = EntityState(state: "playing", attributes: [:])
-    #expect(MediaKeysLogic.computePositionState(live, nowSec: nowSec) == PositionState(duration: nil, playbackRate: 1.0, position: 0))
+    #expect(MediaKeysLogic.computePositionState(live, nowSec: nowSec) == PositionState(duration: nil, position: 0))
+
+    let noDurationWithPos = EntityState(
+        state: "playing",
+        attributes: [
+            "media_position": .number(26),
+            "media_position_updated_at": .string("2026-12-25T10:00:00.500000+00:00"),
+        ]
+    )
+    #expect(MediaKeysLogic.computePositionState(noDurationWithPos, nowSec: nowSec) == PositionState(duration: nil, position: 41))
+    #expect(MediaKeysLogic.computeRelativeSeek(noDurationWithPos, deltaSec: 10, nowSec: nowSec) == 51)
+    #expect(MediaKeysLogic.computeRelativeSeek(noDurationWithPos, deltaSec: -50, nowSec: nowSec) == 0)
 }
 
 @Test func computeRelativeSeekClampsBounds() {
@@ -156,20 +167,6 @@ import Testing
         navigation: NavigationBehavior(mode: .fastForwardRewind),
         direction: 1
     ) == nil)
-}
-
-@Test func resolvePlayPauseCallChecksSupportedFeatures() {
-    let entry = MediaKeysEntry(entityId: "media_player.tv")
-    let discreteState = EntityState(
-        state: "playing",
-        attributes: ["supported_features": .number(Double(MediaPlayerFeature.play | MediaPlayerFeature.pause))]
-    )
-    #expect(MediaKeysLogic.resolvePlayPauseCall(entry: entry, state: discreteState, nextState: "paused").service == "media_pause")
-    #expect(MediaKeysLogic.resolvePlayPauseCall(entry: entry, state: discreteState, nextState: "playing").service == "media_play")
-
-    let fallbackState = EntityState(state: "playing", attributes: ["supported_features": .number(0)])
-    #expect(MediaKeysLogic.resolvePlayPauseCall(entry: entry, state: fallbackState, nextState: "paused").service == "media_play_pause")
-    #expect(MediaKeysLogic.resolvePlayPauseCall(entry: entry, state: fallbackState, nextState: "playing").service == "media_play_pause")
 }
 
 @Test func applyEntityEventHandlesAddChangeRemove() {
@@ -321,10 +318,4 @@ import Testing
     let allowEar = RemoteCommandFilter(ignoreBluetoothControls: true, ignoreAirPodsEarDetection: false)
     #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: bluetoothButton, filter: allowEar) == true)
     #expect(MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: airPodsEarDetection, filter: allowEar) == false)
-
-    // Bluetooth `Play` toggles to paused when already playing; explicit non-BT `Play` stays playing.
-    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: bluetoothButton) == "paused")
-    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "paused", metadata: bluetoothButton) == "playing")
-    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: controlCenter) == "playing")
-    #expect(MediaKeysLogic.nextStateForPlayCommand(currentState: "playing", metadata: airPodsEarDetection) == "playing")
 }

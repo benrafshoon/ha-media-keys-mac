@@ -24,7 +24,6 @@ final class NowPlayingBridge {
     private var isSleeping = false
     private var sessionPrimed = false
     private var pausePrimeTask: Task<Void, Never>?
-    private var lastActionTime: TimeInterval = 0
 
     private var currentArtworkURL: String = ""
     private var currentArtwork: MPMediaItemArtwork?
@@ -149,7 +148,7 @@ final class NowPlayingBridge {
 
         func bind(
             _ command: MPRemoteCommand,
-            action: @escaping @MainActor @Sendable (NowPlayingBridge, RemoteCommandMetadata) -> Void
+            action: @escaping @MainActor @Sendable (NowPlayingBridge) -> Void
         ) {
             command.addTarget { [weak bridge] event in
                 let metadata = extractCommandMetadata(from: event)
@@ -158,31 +157,25 @@ final class NowPlayingBridge {
                           !MediaKeysLogic.shouldIgnoreRemoteCommand(metadata: metadata, filter: bridge.commandFilter) else {
                         return
                     }
-                    action(bridge, metadata)
+                    action(bridge)
                 }
                 return .success
             }
         }
 
-        bind(center.playCommand) { bridge, metadata in
-            guard let target = bridge.activeTarget else { return }
-            let nextState = MediaKeysLogic.nextStateForPlayCommand(
-                currentState: target.state.state,
-                metadata: metadata
-            )
-            bridge.handlePlayPause(nextState: nextState)
+        bind(center.playCommand) { bridge in
+            bridge.handleMediaCommand("media_play")
         }
-        bind(center.pauseCommand) { bridge, _ in
-            bridge.handlePlayPause(nextState: "paused")
+        bind(center.pauseCommand) { bridge in
+            bridge.handleMediaCommand("media_pause")
         }
-        bind(center.togglePlayPauseCommand) { bridge, _ in
-            guard let target = bridge.activeTarget else { return }
-            bridge.handlePlayPause(nextState: target.state.state == "playing" ? "paused" : "playing")
+        bind(center.togglePlayPauseCommand) { bridge in
+            bridge.handleMediaCommand("media_play_pause")
         }
-        bind(center.nextTrackCommand) { bridge, _ in
+        bind(center.nextTrackCommand) { bridge in
             bridge.handleNav(direction: 1)
         }
-        bind(center.previousTrackCommand) { bridge, _ in
+        bind(center.previousTrackCommand) { bridge in
             bridge.handleNav(direction: -1)
         }
 
@@ -206,43 +199,17 @@ final class NowPlayingBridge {
         center.changePlaybackPositionCommand.isEnabled = enabled && canSeek
     }
 
-    private func allowAction() -> Bool {
-        guard !isSleeping else { return false }
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastActionTime < 0.15 {
-            return false
-        }
-        lastActionTime = now
-        return true
-    }
-
-    private func handlePlayPause(nextState: String) {
-        guard allowAction(), let target = activeTarget else { return }
-        let call = MediaKeysLogic.resolvePlayPauseCall(
-            entry: target.entry,
-            state: target.state,
-            nextState: nextState
-        )
-        onServiceCall?(call)
-
-        // Optimistic Now Playing update so Control Center reflects the change immediately.
-        cancelPausePrime()
-        sessionPrimed = true
-        var optimisticState = target.state
-        let currentPos = MediaKeysLogic.computePositionState(target.state)
-        optimisticState.state = nextState
-        if currentPos.duration != nil {
-            optimisticState.attributes["media_position"] = .number(currentPos.position)
-            optimisticState.attributes["media_position_updated_at"] = .string(
-                ISO8601DateFormatter().string(from: Date())
-            )
-        }
-        activeTarget = ActiveTarget(entry: target.entry, state: optimisticState)
-        publishNowPlaying(for: optimisticState)
+    private func handleMediaCommand(_ service: String) {
+        guard !isSleeping, let target = activeTarget else { return }
+        onServiceCall?(ServiceCall(
+            domain: "media_player",
+            service: service,
+            data: ["entity_id": .string(target.entry.entityId)]
+        ))
     }
 
     private func handleNav(direction: Int) {
-        guard allowAction(), let target = activeTarget else { return }
+        guard !isSleeping, let target = activeTarget else { return }
         guard let call = MediaKeysLogic.resolveNavCall(
             entry: target.entry,
             state: target.state,
@@ -255,7 +222,7 @@ final class NowPlayingBridge {
     }
 
     private func handleSeekTo(_ seekTime: Double) {
-        guard allowAction(), let target = activeTarget else { return }
+        guard !isSleeping, let target = activeTarget else { return }
         guard MediaKeysLogic.supportsSeek(target.state) else { return }
         let clamped = max(0, seekTime)
         let call = ServiceCall(
@@ -368,7 +335,7 @@ final class NowPlayingBridge {
 
     // MARK: - Brief silent audio pulse for Now Playing focus
 
-    private func pulseSilentAudio(durationNanoseconds: UInt64 = 250_000_000) {
+    private func pulseSilentAudio(durationNanoseconds: UInt64) {
         stopSilentPulse()
         do {
             let player = try AVAudioPlayer(data: silentWavData)

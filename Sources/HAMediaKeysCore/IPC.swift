@@ -1,5 +1,3 @@
-import Foundation
-
 public enum AppIdentifiers {
     public static let mainBundleId = "io.github.benrafshoon.ha-media-keys"
     public static let agentPlistName = "io.github.benrafshoon.ha-media-keys.helper.plist"

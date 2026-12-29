@@ -409,13 +409,6 @@ public final class HAWebSocketClient {
 
     private func handleDisconnect(error: Error) {
         disconnectSocketOnly()
-        guard shouldRun, !isSleeping else {
-            if !shouldRun {
-                onConnectionStateChange?(.disconnected)
-            }
-            return
-        }
-
         onConnectionStateChange?(.error(error.localizedDescription))
         scheduleReconnect()
     }

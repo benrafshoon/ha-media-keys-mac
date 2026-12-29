@@ -1,9 +1,7 @@
 import Foundation
 
 public enum MediaPlayerFeature {
-    public static let pause = 1
     public static let seek = 2
-    public static let play = 16384
 }
 
 public enum MediaKeysLogic {
@@ -55,12 +53,8 @@ public enum MediaKeysLogic {
         _ state: EntityState,
         nowSec: Double = Date().timeIntervalSince1970
     ) -> PositionState {
-        let playbackRate = state.state == "playing" ? 1.0 : 0.0
-        guard let duration = state.attributes["media_duration"]?.doubleValue,
-              duration.isFinite,
-              duration > 0 else {
-            return PositionState(duration: nil, playbackRate: playbackRate, position: 0)
-        }
+        let duration = state.attributes["media_duration"]?.doubleValue
+            .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
 
         var position: Double = 0
         if let basePos = state.attributes["media_position"]?.doubleValue,
@@ -72,10 +66,13 @@ public enum MediaKeysLogic {
                let updatedSec = parseISO8601Seconds(updatedStr) {
                 elapsed = max(0, nowSec - updatedSec)
             }
-            position = min(duration, max(0, basePos + elapsed))
+            position = max(0, basePos + elapsed)
+            if let duration {
+                position = min(duration, position)
+            }
         }
 
-        return PositionState(duration: duration, playbackRate: playbackRate, position: position)
+        return PositionState(duration: duration, position: position)
     }
 
     /// Compute clamped target position (in seconds) for a relative seek delta.
@@ -90,26 +87,6 @@ public enum MediaKeysLogic {
             return min(duration, target)
         }
         return target
-    }
-
-    /// Resolve the Home Assistant service call for Play ("playing") or Pause ("paused").
-    public static func resolvePlayPauseCall(
-        entry: MediaKeysEntry,
-        state: EntityState,
-        nextState: String
-    ) -> ServiceCall {
-        let features = state.supportedFeatures
-        let service: String
-        if nextState == "playing" {
-            service = (features & MediaPlayerFeature.play) != 0 ? "media_play" : "media_play_pause"
-        } else {
-            service = (features & MediaPlayerFeature.pause) != 0 ? "media_pause" : "media_play_pause"
-        }
-        return ServiceCall(
-            domain: "media_player",
-            service: service,
-            data: ["entity_id": .string(entry.entityId)]
-        )
     }
 
     /// Resolve the Home Assistant service call for Previous (-1) / Next (+1).
@@ -331,19 +308,6 @@ public enum MediaKeysLogic {
             return true
         }
         return false
-    }
-
-    /// Resolve the target playback state for an explicit `playCommand`.
-    /// Bluetooth AVRCP headphones (such as AirPods stem press) send `Play` on every press
-    /// when no macOS A2DP audio stream is active, so toggle to `"paused"` when already playing.
-    public static func nextStateForPlayCommand(
-        currentState: String,
-        metadata: RemoteCommandMetadata
-    ) -> String {
-        if metadata.isBluetoothControl, currentState == "playing" {
-            return "paused"
-        }
-        return "playing"
     }
 
     private static func parseHTTPURLComponents(_ raw: String) -> URLComponents? {
